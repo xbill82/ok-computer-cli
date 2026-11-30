@@ -15,6 +15,7 @@ const notion = new Client({
 })
 
 export class Bundle {
+  calendarUrl: string
   estimatedDays: number
   exceeded: boolean
   id: string
@@ -41,6 +42,7 @@ export class Bundle {
     const startDateProperty = properties['Start date']
     const recurrenceProperty = properties.Recurrence
     const queryProperty = properties.Query
+    const calendarProperty = properties.Calendar
 
     this.estimatedDays =
       estimatedDaysProperty && 'number' in estimatedDaysProperty && estimatedDaysProperty.number
@@ -70,6 +72,8 @@ export class Bundle {
         : queryProperty && 'title' in queryProperty && queryProperty.title[0]?.plain_text
           ? queryProperty.title[0].plain_text
           : ''
+    this.calendarUrl =
+      calendarProperty && 'url' in calendarProperty && calendarProperty.url ? calendarProperty.url : ''
   }
 
   get spentDays(): number {

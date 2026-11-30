@@ -11,9 +11,11 @@ import {promisify} from 'node:util'
 
 const execAsync = promisify(exec)
 
-import {getAllBundlesByStatus, getBundleByName, saveBundle} from '../repositories/bundle.repository.js'
+import {Bundle, getAllBundlesByStatus, getBundleByName, saveBundle} from '../repositories/bundle.repository.js'
 import {getAuthClient} from '../services/auth.js'
 import {getConfig} from '../services/config.js'
+import {fetchIcsSlots} from '../services/ics.js'
+import {type TimeSlot, countHours} from '../services/time-slots.js'
 
 export class Hours extends Command {
   static args = {
@@ -61,7 +63,9 @@ export class Hours extends Command {
     const calendarClient = calendar({auth, version: 'v3'})
 
     let searchQuery = args.query
-    let bundle = null
+    let bundle: Bundle | null = null
+    // Bundles whose third-party calendar is included in the monthly recap
+    let recapBundles: Bundle[] = []
 
     if (flags.bundle) {
       bundle = await getBundleByName(flags.bundle)
@@ -102,6 +106,7 @@ export class Hours extends Command {
         const [, startDateStr, endDateStr] = selectedBundleName.split('|')
         bundle = null
         searchQuery = '*'
+        recapBundles = (await getAllBundlesByStatus('In progress')).bundles
         flags['start-date'] = startDateStr
         flags['end-date'] = endDateStr
       } else {
@@ -149,26 +154,46 @@ export class Hours extends Command {
     const config = getConfig()
     const calendarId = (config.calendarId as string) || 'primary'
 
-    const response = await calendarClient.events.list({
-      calendarId,
-      orderBy: 'startTime',
-      singleEvents: true,
-      timeMax: endDate.toISOString(),
-      timeMin: startDate.toISOString(),
+    const emails = this.getUserEmails(config, calendarId)
+
+    const events = await this.listGoogleEvents(calendarClient, calendarId, startDate, endDate)
+    const matchingEvents = events.filter(
+      (event) =>
+        !this.isDeclined(event, emails) &&
+        (searchQuery === '*' || event.summary?.toLowerCase().includes(searchQuery?.toLowerCase() ?? '')),
+    )
+
+    const slots: TimeSlot[] = matchingEvents.flatMap((event) => {
+      if (!event.start?.dateTime || !event.end?.dateTime) return []
+      return [
+        {
+          end: new Date(event.end.dateTime),
+          source: calendarId,
+          start: new Date(event.start.dateTime),
+          summary: event.summary ?? '',
+        },
+      ]
     })
 
-    const events = response.data.items || []
-    const matchingEvents =
-      searchQuery === '*'
-        ? events
-        : events.filter((event: CalendarV3.Schema$Event) =>
-            event.summary?.toLowerCase().includes(searchQuery?.toLowerCase() ?? ''),
-          )
-
-    const totalHours = matchingEvents.reduce(
-      (sum: number, event: CalendarV3.Schema$Event) => sum + this.calculateDuration(event),
-      0,
+    const calendarBundles = (bundle ? [bundle] : recapBundles).filter((b) => b.calendarUrl)
+    const icsResults = await Promise.allSettled(
+      calendarBundles.map((b) =>
+        fetchIcsSlots({emails, source: b.name, timeMax: endDate, timeMin: startDate, url: b.calendarUrl}),
+      ),
     )
+    for (const [index, result] of icsResults.entries()) {
+      if (result.status === 'fulfilled') {
+        slots.push(...result.value)
+        continue
+      }
+
+      // Don't block the whole recap because of a single calendar, but never update a bundle with partial data
+      if (bundle) throw result.reason
+      this.warn(`Calendar of bundle ${calendarBundles[index].name} ignored: ${(result.reason as Error).message}`)
+    }
+
+    // Overlapping events (e.g. the same meeting in two calendars) are only counted once
+    const totalHours = countHours(slots)
 
     const totalDays = totalHours / 7
     const totalHoursFormatted = totalHours.toFixed(2)
@@ -230,7 +255,7 @@ export class Hours extends Command {
 
     if (flags.verbose) {
       this.log(`\nMatching events:`)
-      this.printEvents(matchingEvents)
+      this.printSlots(slots)
     }
   }
 
@@ -276,16 +301,51 @@ export class Hours extends Command {
     }
   }
 
-  private printEvents(events: CalendarV3.Schema$Event[]): void {
-    for (const event of events) {
-      this.log(`- ${format(new Date(event.start?.dateTime || ''), 'yyyy-MM-dd HH:mm')} - ${event.summary}`)
+  private printSlots(slots: TimeSlot[]): void {
+    const sorted = [...slots].sort((a, b) => a.start.getTime() - b.start.getTime())
+    for (const slot of sorted) {
+      this.log(`- ${format(slot.start, 'yyyy-MM-dd HH:mm')} - ${slot.summary} (${slot.source})`)
     }
   }
 
-  private calculateDuration(event: CalendarV3.Schema$Event): number {
-    if (!event.start?.dateTime || !event.end?.dateTime) return 0
-    const start = new Date(event.start.dateTime)
-    const end = new Date(event.end.dateTime)
-    return (end.getTime() - start.getTime()) / (1000 * 60 * 60) // Convert to hours
+  private async listGoogleEvents(
+    calendarClient: CalendarV3.Calendar,
+    calendarId: string,
+    timeMin: Date,
+    timeMax: Date,
+  ): Promise<CalendarV3.Schema$Event[]> {
+    const events: CalendarV3.Schema$Event[] = []
+    let pageToken: string | undefined
+
+    do {
+      // eslint-disable-next-line no-await-in-loop
+      const response = await calendarClient.events.list({
+        calendarId,
+        maxResults: 2500,
+        orderBy: 'startTime',
+        pageToken,
+        singleEvents: true,
+        timeMax: timeMax.toISOString(),
+        timeMin: timeMin.toISOString(),
+      })
+      events.push(...(response.data.items || []))
+      pageToken = response.data.nextPageToken ?? undefined
+    } while (pageToken)
+
+    return events
+  }
+
+  // Emails identifying the user as an attendee, used to exclude declined invitations.
+  // Configurable via "emails" in the config file, defaults to the calendar id.
+  private getUserEmails(config: Record<string, unknown>, calendarId: string): string[] {
+    const emails = Array.isArray(config.emails) ? (config.emails as string[]) : [calendarId]
+    return emails.filter((email) => email.includes('@')).map((email) => email.toLowerCase())
+  }
+
+  private isDeclined(event: CalendarV3.Schema$Event, emails: string[]): boolean {
+    return (event.attendees ?? []).some(
+      (attendee) =>
+        (attendee.self || emails.includes(attendee.email?.toLowerCase() ?? '')) && attendee.responseStatus === 'declined',
+    )
   }
 }
