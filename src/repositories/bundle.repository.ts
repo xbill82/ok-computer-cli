@@ -19,6 +19,9 @@ export class Bundle {
   estimatedDays: number
   exceeded: boolean
   id: string
+  jiraApiToken: string
+  jiraBoardUrl: string
+  jiraEmail: string
   name: string
   query: string
   recurrence: string
@@ -43,6 +46,9 @@ export class Bundle {
     const recurrenceProperty = properties.Recurrence
     const queryProperty = properties.Query
     const calendarProperty = properties.Calendar
+    const jiraBoardProperty = properties['Jira Board']
+    const jiraEmailProperty = properties['Jira Email']
+    const jiraApiTokenProperty = properties['Jira API Token']
 
     this.estimatedDays =
       estimatedDaysProperty && 'number' in estimatedDaysProperty && estimatedDaysProperty.number
@@ -74,6 +80,22 @@ export class Bundle {
           : ''
     this.calendarUrl =
       calendarProperty && 'url' in calendarProperty && calendarProperty.url ? calendarProperty.url : ''
+    this.jiraBoardUrl =
+      jiraBoardProperty && 'url' in jiraBoardProperty && jiraBoardProperty.url
+        ? jiraBoardProperty.url
+        : jiraBoardProperty && 'rich_text' in jiraBoardProperty && jiraBoardProperty.rich_text[0]?.plain_text
+          ? jiraBoardProperty.rich_text[0].plain_text
+          : ''
+    this.jiraEmail =
+      jiraEmailProperty && 'email' in jiraEmailProperty && jiraEmailProperty.email
+        ? jiraEmailProperty.email
+        : jiraEmailProperty && 'rich_text' in jiraEmailProperty && jiraEmailProperty.rich_text[0]?.plain_text
+          ? jiraEmailProperty.rich_text[0].plain_text
+          : ''
+    this.jiraApiToken =
+      jiraApiTokenProperty && 'rich_text' in jiraApiTokenProperty && jiraApiTokenProperty.rich_text[0]?.plain_text
+        ? jiraApiTokenProperty.rich_text[0].plain_text
+        : ''
   }
 
   get spentDays(): number {

@@ -7,6 +7,9 @@ import ora from 'ora'
 import {Bundle, getAllBundlesByStatus, getBundleByName} from '../repositories/bundle.repository.js'
 import {getAuthClient} from '../services/auth.js'
 import {getConfig} from '../services/config.js'
+import {type JiraIssue, getAssignedIssues} from '../services/jira.js'
+
+const freeInput = () => input({default: 'WIP', message: 'Task name:'})
 
 export class Pomodoro extends Command {
   static description = 'Start a timer for a bundle and create a calendar event'
@@ -54,12 +57,7 @@ export class Pomodoro extends Command {
     }
 
     // 2. Task name prompt
-    let taskName =
-      flags.task ||
-      (await input({
-        default: 'WIP',
-        message: 'Task name:',
-      }))
+    let taskName = flags.task || (await this.promptTaskName(bundle))
 
     // 3. Run timer
     const timerResult = await this.runTimer()
@@ -133,6 +131,42 @@ export class Pomodoro extends Command {
     const seconds = totalSeconds % 60
 
     return `${hours.toString().padStart(2, '0')}:${minutes.toString().padStart(2, '0')}:${seconds.toString().padStart(2, '0')}`
+  }
+
+  // Offers the Jira issues assigned to the user when the bundle has a Jira board, free input otherwise
+  private async promptTaskName(bundle: Bundle): Promise<string> {
+    if (!bundle.jiraBoardUrl) return freeInput()
+
+    const spinner = ora('Loading Jira issues...').start()
+    let issues: JiraIssue[]
+    try {
+      issues = await getAssignedIssues(bundle.jiraBoardUrl, {apiToken: bundle.jiraApiToken, email: bundle.jiraEmail})
+      spinner.stop()
+    } catch (error) {
+      spinner.stop()
+      this.warn(`Jira issues ignored: ${(error as Error).message}`)
+      return freeInput()
+    }
+
+    if (issues.length === 0) {
+      this.log('No Jira issues assigned to you on this board')
+      return freeInput()
+    }
+
+    const OTHER = Symbol('other')
+    const choice = await select<JiraIssue | typeof OTHER>({
+      choices: [
+        ...issues.map((issue) => ({
+          description: issue.status,
+          name: `${issue.key} ${issue.summary}`,
+          value: issue,
+        })),
+        {name: 'Other...', value: OTHER},
+      ],
+      message: 'Select a Jira issue:',
+    })
+
+    return choice === OTHER ? freeInput() : `${choice.key} ${choice.summary}`
   }
 
   private runTimer(): Promise<{endTime: Date; startTime: Date} | null> {
